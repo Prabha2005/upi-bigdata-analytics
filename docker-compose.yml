@@ -1,0 +1,234 @@
+services:
+  namenode:
+    image: apache/hadoop:3.4.3
+    hostname: namenode
+    command: ["hdfs", "namenode"]
+    environment:
+      ENSURE_NAMENODE_DIR: /opt/hadoop/data/namenode/current
+    volumes:
+      - ./hadoop/config:/opt/hadoop/etc/hadoop
+      - namenode_metadata:/opt/hadoop/data/namenode
+    ports:
+      - "9870:9870"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl --fail --silent --show-error http://localhost:9870/jmx?qry=Hadoop:service=NameNode,name=NameNodeStatus >/dev/null",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  datanode:
+    image: apache/hadoop:3.4.3
+    hostname: datanode
+    command: ["hdfs", "datanode"]
+    depends_on:
+      namenode:
+        condition: service_healthy
+    volumes:
+      - ./hadoop/config:/opt/hadoop/etc/hadoop
+      - datanode_blocks:/opt/hadoop/data/datanode
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl --fail --silent --show-error http://localhost:9864/ >/dev/null",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: metastore_db
+      POSTGRES_USER: ${HIVE_DB_USER:-hive}
+      POSTGRES_PASSWORD: ${HIVE_DB_PASSWORD:?Set HIVE_DB_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -q -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\"",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  hive-metastore:
+    image: apache/hive:4.2.1
+    hostname: hive-metastore
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        if [ ! -r /tmp/ext-jars/postgresql-42.7.5.jar ]; then
+          echo "ERROR: PostgreSQL JDBC driver is missing or unreadable."
+          exit 1
+        fi
+        HADOOP_USER_NAME=hadoop /opt/hadoop/bin/hdfs \
+          --config /opt/hive-custom-conf-source dfs -mkdir -p /upi/warehouse
+        HADOOP_USER_NAME=hadoop /opt/hadoop/bin/hdfs \
+          --config /opt/hive-custom-conf-source dfs -chown -R hive:hive /upi/warehouse
+        for f in core-site.xml hive-site.xml; do
+          if [ -L "/opt/hive/conf/$$f" ]; then
+            rm -f "/opt/hive/conf/$$f"
+          fi
+        done
+        exec /entrypoint.sh
+    environment:
+      SERVICE_NAME: metastore
+      DB_DRIVER: postgres
+      IS_RESUME: "true"
+      HIVE_CUSTOM_CONF_DIR: /opt/hive-custom-conf-source
+      DEFAULT_FS: hdfs://namenode:9000
+      HIVE_WAREHOUSE_PATH: /upi/warehouse
+      HIVE_DB_USER: ${HIVE_DB_USER:-hive}
+      HIVE_DB_PASSWORD: ${HIVE_DB_PASSWORD:?Set HIVE_DB_PASSWORD}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      namenode:
+        condition: service_healthy
+    volumes:
+      - ./hive/ext-jars:/tmp/ext-jars:ro
+    configs:
+      - source: hive_site
+        target: /opt/hive-custom-conf-source/hive-site.xml
+      - source: hive_core_site
+        target: /opt/hive-custom-conf-source/core-site.xml
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/9083'",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  hiveserver2:
+    image: apache/hive:4.2.1
+    hostname: hiveserver2
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        for f in core-site.xml hive-site.xml; do
+          if [ -L "/opt/hive/conf/$$f" ]; then
+            rm -f "/opt/hive/conf/$$f"
+          fi
+        done
+        pid_file=/opt/hive/conf/hiveserver2.pid
+        if [ -f "$$pid_file" ]; then
+          pid="$(cat "$$pid_file")"
+          if [ "$$pid" = "1" ]; then
+            if [ "$$$$" -ne 1 ]; then
+              echo "ERROR: Refusing to remove HiveServer2 PID file unless this pre-start shell is PID 1."
+              exit 1
+            fi
+            rm -f "$$pid_file"
+          fi
+        fi
+        exec /entrypoint.sh
+    environment:
+      SERVICE_NAME: hiveserver2
+      DB_DRIVER: postgres
+      IS_RESUME: "true"
+      HIVE_CUSTOM_CONF_DIR: /opt/hive-custom-conf-source
+      DEFAULT_FS: hdfs://namenode:9000
+      HIVE_WAREHOUSE_PATH: /upi/warehouse
+    depends_on:
+      hive-metastore:
+        condition: service_healthy
+      namenode:
+        condition: service_healthy
+    volumes:
+      - ./hive/ext-jars:/tmp/ext-jars:ro
+    configs:
+      - source: hive_site
+        target: /opt/hive-custom-conf-source/hive-site.xml
+      - source: hive_core_site
+        target: /opt/hive-custom-conf-source/core-site.xml
+    ports:
+      - "10000:10000"
+      - "10002:10002"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/10000'",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+volumes:
+  namenode_metadata:
+  datanode_blocks:
+  postgres_data:
+
+configs:
+  hive_site:
+    content: |
+      <?xml version="1.0" encoding="UTF-8"?>
+      <configuration>
+        <property>
+          <name>hive.metastore.warehouse.dir</name>
+          <value>hdfs://namenode:9000/upi/warehouse</value>
+        </property>
+        <property>
+          <name>hive.query.results.cache.directory</name>
+          <value>hdfs://namenode:9000/upi/warehouse/_resultscache_</value>
+        </property>
+        <property>
+          <name>hive.metastore.uris</name>
+          <value>thrift://hive-metastore:9083</value>
+        </property>
+        <property>
+          <name>hive.metastore.event.db.notification.api.auth</name>
+          <value>false</value>
+        </property>
+        <property>
+          <name>hive.server2.enable.doAs</name>
+          <value>false</value>
+        </property>
+        <property>
+          <name>javax.jdo.option.ConnectionURL</name>
+          <value>jdbc:postgresql://postgres:5432/metastore_db</value>
+        </property>
+        <property>
+          <name>javax.jdo.option.ConnectionDriverName</name>
+          <value>org.postgresql.Driver</value>
+        </property>
+        <property>
+          <name>javax.jdo.option.ConnectionUserName</name>
+          <value>${HIVE_DB_USER:-hive}</value>
+        </property>
+        <property>
+          <name>javax.jdo.option.ConnectionPassword</name>
+          <value>${HIVE_DB_PASSWORD:?Set HIVE_DB_PASSWORD}</value>
+        </property>
+      </configuration>
+  hive_core_site:
+    content: |
+      <?xml version="1.0" encoding="UTF-8"?>
+      <configuration>
+        <property>
+          <name>fs.defaultFS</name>
+          <value>hdfs://namenode:9000</value>
+        </property>
+      </configuration>

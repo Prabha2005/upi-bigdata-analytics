@@ -21,6 +21,8 @@ logs/
 spark-warehouse/
 metastore_db/
 derby.log/
+hiveserver2-full.log
+hiveserver2-thread-dump.txt
 
 # IDE
 .vscode/
@@ -29,3 +31,9 @@ derby.log/
 # OS
 .DS_Store
 Thumbs.db
+
+# Third-party JDBC binary (obtain separately for the legacy Hive experiment)
+hive/ext-jars/*.jar
+
+# Internal project documentation
+/PROJECT_OVERVIEW.md
